@@ -1,0 +1,95 @@
+name: Build EasyRPG Player (Windows / MZ Auto-Wrap)
+
+on:
+  push:
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build-easyrpg-windows.yml'
+  workflow_dispatch:
+    inputs:
+      easyrpg_version:
+        description: 'EasyRPG Player version tag'
+        required: true
+        default: '0.8.1.1'
+        type: choice
+        options:
+          - '0.8.1.1'
+          - '0.8.1'
+      arch:
+        description: 'Windows Architecture'
+        required: true
+        default: 'x64'
+        type: choice
+        options:
+          - 'x64'
+          - 'x86'
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    env:
+      EASYRPG_VER: ${{ github.event.inputs.easyrpg_version || '0.8.1.1' }}
+      TARGET_ARCH: ${{ github.event.inputs.arch || 'x64' }}
+      EASYRPG_BUILDSCRIPTS: C:\easyrpg-buildscripts
+
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+
+      - name: Clone EasyRPG Player source
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "$env:EASYRPG_VER" https://github.com/EasyRPG/Player.git player-src
+
+      - name: Apply MZ Auto-Wrap C++ patch
+        shell: pwsh
+        run: |
+          git -C player-src apply --check --whitespace=error ../patches/easyrpg-0.8.1.1-mz-autowrap.patch
+          git -C player-src apply --whitespace=nowarn ../patches/easyrpg-0.8.1.1-mz-autowrap.patch
+          git -C player-src diff --stat
+
+      - name: Download EasyRPG prebuilt Windows toolchain (vcpkg static libs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:EASYRPG_BUILDSCRIPTS\windows\vcpkg" | Out-Null
+          curl.exe -SLo toolchain-windows.zip https://ci.easyrpg.org/downloads/windows/toolchain-windows.zip
+          tar.exe -xf toolchain-windows.zip -C "$env:EASYRPG_BUILDSCRIPTS\windows\vcpkg" --strip-components=1
+          Remove-Item toolchain-windows.zip -Force
+
+      - name: Configure and Build Player.exe (Release, static)
+        shell: pwsh
+        run: |
+          $triplet = "$env:TARGET_ARCH-windows-static"
+          $shareDir = Join-Path "$env:EASYRPG_BUILDSCRIPTS\windows\vcpkg\installed\$triplet" "share"
+          if (Test-Path (Join-Path $shareDir "sdl3")) {
+            $preset = "windows-$env:TARGET_ARCH-vs2022-sdl3-release"
+          } else {
+            $preset = "windows-$env:TARGET_ARCH-vs2022-release"
+          }
+          Write-Host "Selected CMake preset: $preset"
+
+          Push-Location player-src
+          cmake --preset $preset "-DPLAYER_BUILD_LIBLCF=ON" "-DPLAYER_BUILD_LIBLCF_BRANCH=0.8.1" "-DPLAYER_VERSION_APPEND=-AutoWrap"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build --preset $preset --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exe = Get-ChildItem -Path "player-src\build" -Recurse -Filter "Player.exe" | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "Player.exe not found after build!"
+            exit 1
+          }
+          Copy-Item $exe.FullName "dist\Player.exe" -Force
+          if (Test-Path "EasyRPG.ini") { Copy-Item "EasyRPG.ini" "dist\EasyRPG.ini" -Force }
+          if (Test-Path "README_JP.txt") { Copy-Item "README_JP.txt" "dist\README_JP.txt" -Force }
+          Get-Item "dist\Player.exe" | Format-List Name, Length, LastWriteTime
+
+      - name: Upload Player.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasyRPG-Player-${{ env.EASYRPG_VER }}-AutoWrap-win-${{ env.TARGET_ARCH }}
+          path: dist/
+          retention-days: 30
