@@ -69,10 +69,7 @@ jobs:
           Write-Host "Selected CMake preset: $preset"
 
           Push-Location player-src
-          cmake --preset $preset `
-            -DPLAYER_BUILD_LIBLCF=ON `
-            -DPLAYER_BUILD_LIBLCF_BRANCH=0.8.1 `
-            -DPLAYER_VERSION_APPEND="-AutoWrap"
+          cmake --preset $preset "-DPLAYER_BUILD_LIBLCF=ON" "-DPLAYER_BUILD_LIBLCF_BRANCH=0.8.1" "-DPLAYER_VERSION_APPEND=-AutoWrap"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cmake --build --preset $preset --config Release --parallel
