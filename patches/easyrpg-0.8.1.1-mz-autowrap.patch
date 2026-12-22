@@ -551,7 +551,7 @@ index e0e810c..8923d19 100644
  
  	auto format = GetDynamicFormat(sdl_pixel_fmt);
 diff --git a/src/window_message.cpp b/src/window_message.cpp
-index dbde321..fac4579 100644
+index dbde321..35d59e3 100644
 --- a/src/window_message.cpp
 +++ b/src/window_message.cpp
 @@ -16,6 +16,7 @@
@@ -562,7 +562,7 @@ index dbde321..fac4579 100644
  #include <cctype>
  #include <sstream>
  #include <iterator>
-@@ -81,6 +82,351 @@ void DebugLogText(const char* fmt, Args&&... args) {
+@@ -81,6 +82,413 @@ void DebugLogText(const char* fmt, Args&&... args) {
  template <typename... Args>
  void DebugLogText(const char*, Args&&...) { }
  #endif
@@ -911,10 +911,72 @@ index dbde321..fac4579 100644
 +	return result;
 +}
 +
++std::string ClipOffscreenSpacePushedChoice(std::string_view raw_line, int max_choice_width, const Font& font) {
++	bool has_page_break = (!raw_line.empty() && raw_line.back() == '\f');
++	std::string_view body = has_page_break ? raw_line.substr(0, raw_line.size() - 1) : raw_line;
++	if (body.empty()) {
++		return std::string(raw_line);
++	}
++
++	auto tokens = TokenizeMessageLine(body, font);
++	int total_width = 0;
++	for (const auto& tk : tokens) {
++		total_width += tk.width;
++	}
++	if (total_width <= max_choice_width) {
++		return std::string(raw_line);
++	}
++
++	// Strip trailing off-screen space-pushed text (e.g. "満室" + 8-10 full-width spaces + "0 G")
++	// when a long contiguous space run (>= 72px) pushes the hidden tail to/past the right edge.
++	constexpr int kHideRunMinPx = 72;
++	int x = 0;
++	int ws_run_width = 0;
++	size_t ws_run_start = tokens.size();
++	size_t cut_idx = tokens.size();
++
++	for (size_t i = 0; i < tokens.size(); ++i) {
++		const auto& tk = tokens[i];
++		if (tk.is_whitespace) {
++			if (ws_run_width == 0) {
++				ws_run_start = i;
++			}
++			ws_run_width += tk.width;
++			x += tk.width;
++		} else if (tk.width > 0) {
++			if (ws_run_width >= kHideRunMinPx && x >= (max_choice_width - 12)) {
++				cut_idx = ws_run_start;
++				break;
++			}
++			ws_run_width = 0;
++			ws_run_start = tokens.size();
++			x += tk.width;
++		}
++	}
++
++	if (cut_idx == tokens.size()) {
++		return std::string(raw_line);
++	}
++
++	std::string out;
++	if (cut_idx > 0) {
++		out.assign(tokens[0].begin, tokens[cut_idx - 1].end);
++	}
++	for (size_t i = cut_idx; i < tokens.size(); ++i) {
++		if (tokens[i].is_escape_cmd && tokens[i].ch == '$') {
++			out.append(tokens[i].begin, tokens[i].end);
++		}
++	}
++	if (has_page_break) {
++		out.push_back('\f');
++	}
++	return out;
++}
++
  } //namespace
  
  // C4428 is nonsense
-@@ -145,24 +491,95 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
+@@ -145,24 +553,96 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
  	}
  
  	const auto& lines = pending_message.GetLines();
@@ -994,8 +1056,9 @@ index dbde321..fac4579 100644
 +				auto_page_broken = false;
 +			}
 +			effective_choice_start = num_lines;
++			const int choice_visible_width = std::max(24, std::min(max_width, 300) - 12);
 +			for (size_t idx = msg_line_count; idx < lines.size(); ++idx) {
-+				append(lines[idx]);
++				append(ClipOffscreenSpacePushedChoice(lines[idx], choice_visible_width, *wrap_font));
 +			}
 +		} else if (pending_message.HasNumberInput()) {
 +			if (num_lines >= max_lines) {
@@ -1013,7 +1076,7 @@ index dbde321..fac4579 100644
  		for (const std::string& line : lines) {
  			/* TODO: don't take commands like \> \< into account when word-wrapping */
  			Game_Message::WordWrap(
-@@ -199,9 +616,9 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
+@@ -199,9 +679,9 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
  void Window_Message::OnFinishPage() {
  	DebugLog("{}: FINISH PAGE");
  
@@ -1025,7 +1088,7 @@ index dbde321..fac4579 100644
  		StartNumberInputProcessing();
  	} else if (!kill_page) {
  		DebugLog("{}: SET PAUSE");
-@@ -291,6 +708,16 @@ void Window_Message::InsertNewPage() {
+@@ -291,6 +771,16 @@ void Window_Message::InsertNewPage() {
  		gold_window->SetBackOpacity(GetBackOpacity());
  	}
  
@@ -1042,7 +1105,7 @@ index dbde321..fac4579 100644
  	if (IsFaceEnabled()) {
  		if (!Main_Data::game_system->IsMessageFaceRightPosition()) {
  			contents_x = LeftMargin + FaceSize + RightFaceMargin;
-@@ -303,13 +730,15 @@ void Window_Message::InsertNewPage() {
+@@ -303,13 +793,15 @@ void Window_Message::InsertNewPage() {
  		contents_x = 0;
  	}
  
@@ -1060,7 +1123,7 @@ index dbde321..fac4579 100644
  		// If there is an input window on the first line
  		StartNumberInputProcessing();
  	}
-@@ -337,8 +766,8 @@ void Window_Message::InsertNewLine() {
+@@ -337,8 +829,8 @@ void Window_Message::InsertNewLine() {
  	contents_y += 16;
  	++line_count;
  
@@ -1071,7 +1134,7 @@ index dbde321..fac4579 100644
  		if (pending_message.GetChoiceResetColor()) {
  			// Check for disabled choices
  			if (!pending_message.IsChoiceEnabled(choice_index)) {
-@@ -760,7 +1189,8 @@ void Window_Message::IncrementLineCharCounter(int width) {
+@@ -760,7 +1252,8 @@ void Window_Message::IncrementLineCharCounter(int width) {
  void Window_Message::UpdateCursorRect() {
  	if (index >= 0) {
  		int x_pos = 2;
@@ -1081,7 +1144,7 @@ index dbde321..fac4579 100644
  		int width = contents->GetWidth() - 4;
  
  		if (IsFaceEnabled()) {
-@@ -892,3 +1322,17 @@ bool Window_Message::IsFaceEnabled() const {
+@@ -892,3 +1385,17 @@ bool Window_Message::IsFaceEnabled() const {
  	return pending_message.IsFaceEnabled() && !Main_Data::game_system->GetMessageFaceName().empty();
  }
  
