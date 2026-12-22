@@ -14,7 +14,7 @@ index a12ca82..c6339c7 100644
  	target_sources(${PROJECT_NAME} PRIVATE
  		src/platform/sdl/sdl2_ui.cpp
 diff --git a/src/game_config_game.cpp b/src/game_config_game.cpp
-index 4a719b5..52df804 100644
+index 4a719b5..794034c 100644
 --- a/src/game_config_game.cpp
 +++ b/src/game_config_game.cpp
 @@ -71,6 +71,14 @@ void Game_ConfigGame::LoadFromArgs(CmdlineParser& cp) {
@@ -32,28 +32,437 @@ index 4a719b5..52df804 100644
  		if (cp.ParseNext(arg, 1, "--engine")) {
  			if (arg.NumValues() > 0) {
  				const auto& v = arg.Value(0);
-@@ -193,6 +201,8 @@ void Game_ConfigGame::LoadFromStream(Filesystem_Stream::InputStream& is) {
+@@ -193,6 +201,15 @@ void Game_ConfigGame::LoadFromStream(Filesystem_Stream::InputStream& is) {
  	new_game.FromIni(ini);
  	engine_str.FromIni(ini);
  	fake_resolution.FromIni(ini);
 +	message_auto_wrap.FromIni(ini);
 +	message_wrap_kinsoku.FromIni(ini);
++	multi_key_switch_id.FromIni(ini);
++	multi_key_start_var_id.FromIni(ini);
++	multi_key_bitmask_var_id.FromIni(ini);
++	key_common_event_c.FromIni(ini);
++	key_common_event_h.FromIni(ini);
++	key_common_events.FromIni(ini);
++	key_common_disable_switch_id.FromIni(ini);
  
  	if (patch_easyrpg.FromIni(ini)) {
  		patch_override = true;
 diff --git a/src/game_config_game.h b/src/game_config_game.h
-index fe9e3ec..584035e 100644
+index fe9e3ec..53c39e5 100644
 --- a/src/game_config_game.h
 +++ b/src/game_config_game.h
-@@ -38,6 +38,8 @@ struct Game_ConfigGame {
+@@ -38,6 +38,15 @@ struct Game_ConfigGame {
  	BoolConfigParam new_game{ "Start new game", "Skips the title screen and starts a new game directly", "Game", "NewGame", false };
  	StringConfigParam engine_str{ "Engine", "", "Game", "Engine", std::string() };
  	BoolConfigParam fake_resolution{ "Fake Metrics", "Makes games run on higher resolutions (with some success)", "Game", "FakeResolution", false };
 +	BoolConfigParam message_auto_wrap{ "Message Auto Wrap", "Automatically wrap long message lines (MZ-style)", "Game", "MessageAutoWrap", true };
 +	BoolConfigParam message_wrap_kinsoku{ "Message Wrap Kinsoku", "Apply Japanese kinsoku rules when auto-wrapping messages", "Game", "MessageWrapKinsoku", true };
++	ConfigParam<int> multi_key_switch_id{ "Multi Key Switch", "Switch ID enabling simultaneous multi-key variable updates (0 = always active when var ID > 0)", "Game", "MultiKeySwitchId", 0 };
++	ConfigParam<int> multi_key_start_var_id{ "Multi Key Start Var", "First variable ID for 10 consecutive multi-key states (0 = disabled)", "Game", "MultiKeyStartVarId", 0 };
++	ConfigParam<int> multi_key_bitmask_var_id{ "Multi Key Bitmask Var", "Variable ID for multi-key bitmask (+0: pressed, +1: triggered; 0 = disabled)", "Game", "MultiKeyBitmaskVarId", 0 };
++	ConfigParam<int> key_common_event_c{ "Key Common Event C", "Common event ID triggered by C key on map (0 = disabled)", "Game", "KeyCommonEventC", 0 };
++	ConfigParam<int> key_common_event_h{ "Key Common Event H", "Common event ID triggered by H key on map (0 = disabled)", "Game", "KeyCommonEventH", 0 };
++	StringConfigParam key_common_events{ "Key Common Events", "Comma-separated KEY:CommonEventID bindings (e.g. C:10,H:11)", "Game", "KeyCommonEvents", std::string() };
++	ConfigParam<int> key_common_disable_switch_id{ "Key Common Disable Switch", "Switch ID that temporarily disables key common event shortcuts (0 = always allowed)", "Game", "KeyCommonDisableSwitchId", 0 };
  	BoolConfigParam patch_easyrpg{ "EasyRPG", "EasyRPG Engine Extensions", "Patch", "EasyRPG", false };
  	BoolConfigParam patch_destiny{ "Destiny Patch", "", "Patch", "Destiny", false };
  	BoolConfigParam patch_dynrpg{ "DynRPG", "", "Patch", "DynRPG", false };
+diff --git a/src/game_map.cpp b/src/game_map.cpp
+index d0adbaa..dbbd1dd 100644
+--- a/src/game_map.cpp
++++ b/src/game_map.cpp
+@@ -32,7 +32,11 @@
+ #include "game_battler.h"
+ #include "game_map.h"
+ #include "game_interpreter_map.h"
++#include <cctype>
+ #include "game_switches.h"
++#include "game_variables.h"
++#include "transition.h"
++#include <lcf/reader_util.h>
+ #include "game_player.h"
+ #include "game_party.h"
+ #include "game_message.h"
+@@ -62,6 +66,204 @@ namespace {
+ 	int screen_width = -1;
+ 	int screen_height = -1;
+ 
++	struct CustomKeyCommonBinding {
++		Input::Keys::InputKey key = Input::Keys::NONE;
++		int common_event_id = 0;
++	};
++
++	Input::Keys::InputKey ParseCustomKeyName(std::string_view raw_name) {
++		size_t b = 0;
++		size_t e = raw_name.size();
++		while (b < e && std::isspace(static_cast<unsigned char>(raw_name[b]))) ++b;
++		while (e > b && std::isspace(static_cast<unsigned char>(raw_name[e - 1]))) --e;
++		if (b >= e) {
++			return Input::Keys::NONE;
++		}
++		std::string name;
++		name.reserve(e - b);
++		for (size_t i = b; i < e; ++i) {
++			name.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(raw_name[i]))));
++		}
++
++		if (name.size() == 1) {
++			char c = name[0];
++			if (c >= 'A' && c <= 'Z') {
++				return static_cast<Input::Keys::InputKey>(Input::Keys::A + (c - 'A'));
++			}
++			if (c >= '0' && c <= '9') {
++				return static_cast<Input::Keys::InputKey>(Input::Keys::N0 + (c - '0'));
++			}
++		}
++		if (name.size() == 2 && name[0] == 'N' && name[1] >= '0' && name[1] <= '9') {
++			return static_cast<Input::Keys::InputKey>(Input::Keys::N0 + (name[1] - '0'));
++		}
++		if (name.size() >= 2 && name[0] == 'F') {
++			int fnum = 0;
++			bool ok = true;
++			for (size_t i = 1; i < name.size(); ++i) {
++				if (name[i] < '0' || name[i] > '9') { ok = false; break; }
++				fnum = fnum * 10 + (name[i] - '0');
++			}
++			if (ok && fnum >= 1 && fnum <= 12) {
++				return static_cast<Input::Keys::InputKey>(Input::Keys::F1 + (fnum - 1));
++			}
++		}
++
++		if (name == "UP") return Input::Keys::UP;
++		if (name == "DOWN") return Input::Keys::DOWN;
++		if (name == "LEFT") return Input::Keys::LEFT;
++		if (name == "RIGHT") return Input::Keys::RIGHT;
++		if (name == "SPACE") return Input::Keys::SPACE;
++		if (name == "TAB") return Input::Keys::TAB;
++		if (name == "RETURN" || name == "ENTER") return Input::Keys::RETURN;
++		if (name == "ESCAPE" || name == "ESC") return Input::Keys::ESCAPE;
++		if (name == "BACKSPACE" || name == "BS") return Input::Keys::BACKSPACE;
++		if (name == "SHIFT") return Input::Keys::SHIFT;
++		if (name == "LSHIFT") return Input::Keys::LSHIFT;
++		if (name == "RSHIFT") return Input::Keys::RSHIFT;
++		if (name == "CTRL") return Input::Keys::CTRL;
++		if (name == "LCTRL") return Input::Keys::LCTRL;
++		if (name == "RCTRL") return Input::Keys::RCTRL;
++		if (name == "ALT") return Input::Keys::ALT;
++		if (name == "LALT") return Input::Keys::LALT;
++		if (name == "RALT") return Input::Keys::RALT;
++		if (name == "INSERT" || name == "INS") return Input::Keys::INSERT;
++		if (name == "DEL" || name == "DELETE") return Input::Keys::DEL;
++		if (name == "HOME") return Input::Keys::HOME;
++		if (name == "END" || name == "ENDS") return Input::Keys::ENDS;
++		if (name == "PGUP" || name == "PAGEUP") return Input::Keys::PGUP;
++		if (name == "PGDN" || name == "PAGEDOWN") return Input::Keys::PGDN;
++
++		return Input::Keys::NONE;
++	}
++
++	bool CustomKeyMatches(Input::Keys::InputKey binding_key, Input::Keys::InputKey raw_key) {
++		if (binding_key == Input::Keys::NONE) return false;
++		if (binding_key == raw_key) return true;
++		if (binding_key == Input::Keys::SHIFT && (raw_key == Input::Keys::LSHIFT || raw_key == Input::Keys::RSHIFT)) return true;
++		if (binding_key == Input::Keys::CTRL && (raw_key == Input::Keys::LCTRL || raw_key == Input::Keys::RCTRL)) return true;
++		if (binding_key == Input::Keys::ALT && (raw_key == Input::Keys::LALT || raw_key == Input::Keys::RALT)) return true;
++		return false;
++	}
++
++	bool IsCustomKeyTriggered(Input::Keys::InputKey key) {
++		if (key == Input::Keys::NONE) return false;
++		if (key == Input::Keys::SHIFT) {
++			return Input::IsRawKeyTriggered(Input::Keys::SHIFT)
++				|| Input::IsRawKeyTriggered(Input::Keys::LSHIFT)
++				|| Input::IsRawKeyTriggered(Input::Keys::RSHIFT);
++		}
++		if (key == Input::Keys::CTRL) {
++			return Input::IsRawKeyTriggered(Input::Keys::CTRL)
++				|| Input::IsRawKeyTriggered(Input::Keys::LCTRL)
++				|| Input::IsRawKeyTriggered(Input::Keys::RCTRL);
++		}
++		if (key == Input::Keys::ALT) {
++			return Input::IsRawKeyTriggered(Input::Keys::ALT)
++				|| Input::IsRawKeyTriggered(Input::Keys::LALT)
++				|| Input::IsRawKeyTriggered(Input::Keys::RALT);
++		}
++		return Input::IsRawKeyTriggered(key);
++	}
++
++	const std::vector<CustomKeyCommonBinding>& GetCustomKeyCommonEventBindings() {
++		static std::string cached_spec;
++		static int cached_c = -1;
++		static int cached_h = -1;
++		static std::vector<CustomKeyCommonBinding> cached_bindings;
++
++		const auto& cfg = Player::game_config;
++		const std::string& spec = cfg.key_common_events.Get();
++		const int ce_c = cfg.key_common_event_c.Get();
++		const int ce_h = cfg.key_common_event_h.Get();
++
++		if (spec == cached_spec && ce_c == cached_c && ce_h == cached_h) {
++			return cached_bindings;
++		}
++
++		cached_spec = spec;
++		cached_c = ce_c;
++		cached_h = ce_h;
++		cached_bindings.clear();
++
++		auto add_binding = [&](Input::Keys::InputKey k, int ce_id) {
++			if (k == Input::Keys::NONE || ce_id <= 0) return;
++			for (auto& existing : cached_bindings) {
++				if (existing.key == k) {
++					existing.common_event_id = ce_id;
++					return;
++				}
++			}
++			cached_bindings.push_back({k, ce_id});
++		};
++
++		if (ce_c > 0) {
++			add_binding(Input::Keys::C, ce_c);
++		}
++		if (ce_h > 0) {
++			add_binding(Input::Keys::H, ce_h);
++		}
++
++		size_t pos = 0;
++		while (pos < spec.size()) {
++			size_t comma = spec.find(',', pos);
++			if (comma == std::string::npos) {
++				comma = spec.size();
++			}
++			std::string_view item(spec.data() + pos, comma - pos);
++			size_t sep = item.find(':');
++			if (sep == std::string_view::npos) {
++				sep = item.find('=');
++			}
++			if (sep != std::string_view::npos) {
++				auto key = ParseCustomKeyName(item.substr(0, sep));
++				std::string_view id_sv = item.substr(sep + 1);
++				size_t b = 0;
++				size_t e = id_sv.size();
++				while (b < e && std::isspace(static_cast<unsigned char>(id_sv[b]))) ++b;
++				while (e > b && std::isspace(static_cast<unsigned char>(id_sv[e - 1]))) --e;
++				int ce_id = 0;
++				bool valid_num = (b < e);
++				for (size_t i = b; i < e; ++i) {
++					if (id_sv[i] < '0' || id_sv[i] > '9') { valid_num = false; break; }
++					ce_id = ce_id * 10 + (id_sv[i] - '0');
++				}
++				if (valid_num && key != Input::Keys::NONE && ce_id > 0) {
++					add_binding(key, ce_id);
++				}
++			}
++			pos = comma + 1;
++		}
++
++		return cached_bindings;
++	}
++
++	bool IsCustomMultiKeyActive() {
++		const auto& cfg = Player::game_config;
++		if (cfg.multi_key_start_var_id.Get() <= 0 && cfg.multi_key_bitmask_var_id.Get() <= 0) {
++			return false;
++		}
++		const int sw_id = cfg.multi_key_switch_id.Get();
++		if (sw_id > 0) {
++			if (!Main_Data::game_switches || !Main_Data::game_switches->Get(sw_id)) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++	bool IsCustomKeyCommonActive() {
++		if (GetCustomKeyCommonEventBindings().empty()) {
++			return false;
++		}
++		const int disable_sw = Player::game_config.key_common_disable_switch_id.Get();
++		if (disable_sw > 0 && Main_Data::game_switches && Main_Data::game_switches->Get(disable_sw)) {
++			return false;
++		}
++		return true;
++	}
++
++
+ 	lcf::rpg::SaveMapInfo map_info;
+ 	lcf::rpg::SavePanorama panorama;
+ 
+@@ -1250,7 +1452,91 @@ int Game_Map::CheckEvent(int x, int y) {
+ 	return 0;
+ }
+ 
++void Game_Map::UpdateCustomMultiKey() {
++	if (!Main_Data::game_variables || !IsCustomMultiKeyActive()) {
++		return;
++	}
++
++	struct ChannelState {
++		bool pressed;
++		bool triggered;
++	};
++
++	const ChannelState channels[10] = {
++		{ Input::IsRawKeyPressed(Input::Keys::DOWN)  || Input::IsPressed(Input::DOWN),     Input::IsRawKeyTriggered(Input::Keys::DOWN)  || Input::IsTriggered(Input::DOWN) },
++		{ Input::IsRawKeyPressed(Input::Keys::LEFT)  || Input::IsPressed(Input::LEFT),     Input::IsRawKeyTriggered(Input::Keys::LEFT)  || Input::IsTriggered(Input::LEFT) },
++		{ Input::IsRawKeyPressed(Input::Keys::RIGHT) || Input::IsPressed(Input::RIGHT),    Input::IsRawKeyTriggered(Input::Keys::RIGHT) || Input::IsTriggered(Input::RIGHT) },
++		{ Input::IsRawKeyPressed(Input::Keys::UP)    || Input::IsPressed(Input::UP),       Input::IsRawKeyTriggered(Input::Keys::UP)    || Input::IsTriggered(Input::UP) },
++		{ Input::IsRawKeyPressed(Input::Keys::Z)     || Input::IsPressed(Input::DECISION), Input::IsRawKeyTriggered(Input::Keys::Z)     || Input::IsTriggered(Input::DECISION) },
++		{ Input::IsRawKeyPressed(Input::Keys::X)     || Input::IsPressed(Input::CANCEL),   Input::IsRawKeyTriggered(Input::Keys::X)     || Input::IsTriggered(Input::CANCEL) },
++		{ Input::IsRawKeyPressed(Input::Keys::D), Input::IsRawKeyTriggered(Input::Keys::D) },
++		{ Input::IsRawKeyPressed(Input::Keys::F), Input::IsRawKeyTriggered(Input::Keys::F) },
++		{ Input::IsRawKeyPressed(Input::Keys::J), Input::IsRawKeyTriggered(Input::Keys::J) },
++		{ Input::IsRawKeyPressed(Input::Keys::K), Input::IsRawKeyTriggered(Input::Keys::K) },
++	};
++
++	auto set_var_if_changed = [](int var_id, int value) {
++		if (var_id <= 0 || !Main_Data::game_variables->IsValid(var_id)) {
++			return;
++		}
++		if (Main_Data::game_variables->Get(var_id) != value) {
++			Main_Data::game_variables->Set(var_id, value);
++			Game_Map::SetNeedRefreshForVarChange(var_id);
++		}
++	};
++
++	const int start_var = Player::game_config.multi_key_start_var_id.Get();
++	const int bitmask_var = Player::game_config.multi_key_bitmask_var_id.Get();
++
++	int pressed_mask = 0;
++	int triggered_mask = 0;
++
++	for (int i = 0; i < 10; ++i) {
++		const int state = channels[i].triggered ? 1 : (channels[i].pressed ? 2 : 0);
++		if (start_var > 0) {
++			set_var_if_changed(start_var + i, state);
++		}
++		if (channels[i].pressed) {
++			pressed_mask |= (1 << i);
++		}
++		if (channels[i].triggered) {
++			triggered_mask |= (1 << i);
++		}
++	}
++
++	if (bitmask_var > 0) {
++		set_var_if_changed(bitmask_var, pressed_mask);
++		set_var_if_changed(bitmask_var + 1, triggered_mask);
++	}
++}
++
++bool Game_Map::IsCustomKeySuppressed(Input::Keys::InputKey key) {
++	if (!Scene::instance || Scene::instance->type != Scene::Map || !Main_Data::game_switches) {
++		return false;
++	}
++
++	if (IsCustomMultiKeyActive()) {
++		if (key == Input::Keys::D || key == Input::Keys::F || key == Input::Keys::J || key == Input::Keys::K) {
++			return true;
++		}
++	}
++
++	if (IsCustomKeyCommonActive() && !Game_Message::IsMessageActive() && (!interpreter || !interpreter->IsRunning())) {
++		for (const auto& binding : GetCustomKeyCommonEventBindings()) {
++			if (CustomKeyMatches(binding.key, key)) {
++				return true;
++			}
++		}
++	}
++
++	return false;
++}
++
+ void Game_Map::Update(MapUpdateAsyncContext& actx, bool is_preupdate) {
++	if (!actx.IsActive() && !is_preupdate) {
++		UpdateCustomMultiKey();
++	}
++
+ 	if (GetNeedRefresh()) {
+ 		Refresh();
+ 	}
+@@ -1413,6 +1699,7 @@ bool Game_Map::UpdateForegroundEvents(MapUpdateAsyncContext& actx) {
+ 		return false;
+ 	}
+ 
++	bool checked_custom_key_common = false;
+ 	while (!interp.IsRunning() && !interp.ReachedLoopLimit()) {
+ 		interp.Clear();
+ 
+@@ -1450,6 +1737,27 @@ bool Game_Map::UpdateForegroundEvents(MapUpdateAsyncContext& actx) {
+ 			run_ev->ClearWaitingForegroundExecution();
+ 		}
+ 
++		if (!interp.IsRunning() && !checked_custom_key_common) {
++			checked_custom_key_common = true;
++			if (IsCustomKeyCommonActive()
++				&& Scene::instance && Scene::instance->type == Scene::Map
++				&& !Game_Message::IsMessageActive()
++				&& !Main_Data::game_player->IsPendingTeleport()
++				&& !Transition::instance().IsActive()
++				&& !Scene::instance->HasRequestedScene())
++			{
++				for (const auto& binding : GetCustomKeyCommonEventBindings()) {
++					if (IsCustomKeyTriggered(binding.key)) {
++						Game_CommonEvent* custom_ce = lcf::ReaderUtil::GetElement(common_events, binding.common_event_id);
++						if (custom_ce && !custom_ce->GetList().empty()) {
++							interp.Push(custom_ce);
++							break;
++						}
++					}
++				}
++			}
++		}
++
+ 		// If no events to run we're finished.
+ 		if (!interp.IsRunning()) {
+ 			break;
+diff --git a/src/game_map.h b/src/game_map.h
+index d7cb291..d6d7995 100644
+--- a/src/game_map.h
++++ b/src/game_map.h
+@@ -27,6 +27,7 @@
+ #include <unordered_set>
+ #include "async_op.h"
+ #include "system.h"
++#include "keys.h"
+ #include "game_commonevent.h"
+ #include "game_event.h"
+ #include "game_vehicle.h"
+@@ -366,6 +367,12 @@ namespace Game_Map {
+ 	 */
+ 	void Update(MapUpdateAsyncContext& actx, bool is_preupdate = false);
+ 
++	/** Updates simultaneous multi-key variables (Arrows, Z/X, D/F/J/K) when configured in EasyRPG.ini */
++	void UpdateCustomMultiKey();
++
++	/** Returns true if a raw key should be suppressed from default logical button mappings while custom key features are active */
++	bool IsCustomKeySuppressed(Input::Keys::InputKey key);
++
+ 	/**
+ 	 * Gets current map info.
+ 	 *
+diff --git a/src/input_source.cpp b/src/input_source.cpp
+index 1498e85..27f6f11 100644
+--- a/src/input_source.cpp
++++ b/src/input_source.cpp
+@@ -26,6 +26,7 @@
+ #include "player.h"
+ #include "output.h"
+ #include "game_system.h"
++#include "game_map.h"
+ #include "main_data.h"
+ #include "version.h"
+ 
+@@ -59,7 +60,7 @@ void Input::UiSource::DoUpdate(bool system_only) {
+ 	UpdateTouch();
+ 
+ 	for (auto& bm: cfg.buttons) {
+-		if (keymask[bm.second]) {
++		if (keymask[bm.second] || Game_Map::IsCustomKeySuppressed(bm.second)) {
+ 			continue;
+ 		}
+ 
 diff --git a/src/platform/sdl/main.cpp b/src/platform/sdl/main.cpp
 index b0fc202..15cfb86 100644
 --- a/src/platform/sdl/main.cpp
