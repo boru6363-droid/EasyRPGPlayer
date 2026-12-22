@@ -1,3 +1,18 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a12ca82..c6339c7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -598,6 +598,10 @@ if(PLAYER_TARGET_PLATFORM STREQUAL "SDL3")
+ 	if(ANDROID)
+ 		set(PLAYER_BUILD_EXECUTABLE OFF)
+ 	endif()
++
++	if(WIN32)
++		target_link_libraries(${PROJECT_NAME} "Dwmapi")
++	endif()
+ elseif(PLAYER_TARGET_PLATFORM STREQUAL "SDL2")
+ 	target_sources(${PROJECT_NAME} PRIVATE
+ 		src/platform/sdl/sdl2_ui.cpp
 diff --git a/src/game_config_game.cpp b/src/game_config_game.cpp
 index 4a719b5..52df804 100644
 --- a/src/game_config_game.cpp
@@ -39,6 +54,93 @@ index fe9e3ec..584035e 100644
  	BoolConfigParam patch_easyrpg{ "EasyRPG", "EasyRPG Engine Extensions", "Patch", "EasyRPG", false };
  	BoolConfigParam patch_destiny{ "Destiny Patch", "", "Patch", "Destiny", false };
  	BoolConfigParam patch_dynrpg{ "DynRPG", "", "Patch", "DynRPG", false };
+diff --git a/src/platform/sdl/main.cpp b/src/platform/sdl/main.cpp
+index b0fc202..15cfb86 100644
+--- a/src/platform/sdl/main.cpp
++++ b/src/platform/sdl/main.cpp
+@@ -22,8 +22,10 @@
+ #include "utils.h"
+ #include "output.h"
+ 
+-#if USE_SDL == 3 // This is needed on Windows, SDL wraps main()
++#if USE_SDL == 3
+ #  include <SDL3/SDL.h>
++// This is needed on Windows, SDL wraps main()
++#  include <SDL3/SDL_main.h>
+ #elif USE_SDL <= 2
+ #  include <SDL.h>
+ #endif
+diff --git a/src/platform/sdl/sdl3_ui.cpp b/src/platform/sdl/sdl3_ui.cpp
+index e0e810c..8923d19 100644
+--- a/src/platform/sdl/sdl3_ui.cpp
++++ b/src/platform/sdl/sdl3_ui.cpp
+@@ -25,7 +25,6 @@
+ 
+ #ifdef _WIN32
+ #  include <windows.h>
+-#  include <SDL_syswm.h>
+ #  include <dwmapi.h>
+ #elif defined(__ANDROID__)
+ #  include <jni.h>
+@@ -86,14 +85,11 @@ static DynamicFormat GetDynamicFormat(uint32_t fmt) {
+ 
+ #ifdef _WIN32
+ HWND GetWindowHandle(SDL_Window* window) {
+-	SDL_SysWMinfo wminfo;
+-	SDL_VERSION(&wminfo.version)
+-	SDL_bool success = SDL_GetWindowWMInfo(window, &wminfo);
+-
+-	if (success < 0)
+-		Output::Error("Wrong SDL version");
+-
+-	return wminfo.info.win.window;
++	return (HWND)SDL_GetPointerProperty(
++		SDL_GetWindowProperties(window),
++		SDL_PROP_WINDOW_WIN32_HWND_POINTER,
++		NULL
++	);
+ }
+ #endif
+ 
+@@ -304,9 +300,7 @@ bool Sdl3Ui::RefreshDisplayMode() {
+ 		#endif
+ 
+ 		#if defined(EMSCRIPTEN) || defined(_WIN32)
+-		// FIXME: This will not DPI-scale on Windows due to SDL2 limitations.
+-		// Is properly fixed in SDL3. See #2764
+-		flags |= SDL_WINDOW_ALLOW_HIGHDPI;
++		flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+ 		#endif
+ 
+ 		// Create our window
+@@ -380,13 +374,6 @@ bool Sdl3Ui::RefreshDisplayMode() {
+ 
+ 		SDL_SetTextureScaleMode(sdl_texture_game, SDL_SCALEMODE_NEAREST);
+ 
+-#ifdef _WIN32
+-		HWND window = GetWindowHandle(sdl_window);
+-		// Not using the enum names because this will fail to build when not using a recent Windows 11 SDK
+-		int window_rounding = 1; // DWMWCP_DONOTROUND
+-		DwmSetWindowAttribute(window, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &window_rounding, sizeof(window_rounding));
+-#endif
+-
+ 		renderer_sg.Dismiss();
+ 		window_sg.Dismiss();
+ 	} else {
+@@ -411,6 +398,13 @@ bool Sdl3Ui::RefreshDisplayMode() {
+ 	// creating the renderer (i.e. Windows), see also comment in SetAppIcon()
+ 	SetAppIcon();
+ 
++#ifdef _WIN32
++	HWND window = GetWindowHandle(sdl_window);
++	// Not using the enum names because this will fail to build when not using a recent Windows 11 SDK
++	int window_rounding = 1; // DWMWCP_DONOTROUND
++	DwmSetWindowAttribute(window, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &window_rounding, sizeof(window_rounding));
++#endif
++
+ 	uint32_t sdl_pixel_fmt = GetDefaultFormat();
+ 
+ 	auto format = GetDynamicFormat(sdl_pixel_fmt);
 diff --git a/src/window_message.cpp b/src/window_message.cpp
 index dbde321..260a957 100644
 --- a/src/window_message.cpp
