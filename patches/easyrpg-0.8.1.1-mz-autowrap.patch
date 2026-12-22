@@ -1,0 +1,571 @@
+diff --git a/src/game_config_game.cpp b/src/game_config_game.cpp
+index 4a719b5..52df804 100644
+--- a/src/game_config_game.cpp
++++ b/src/game_config_game.cpp
+@@ -71,6 +71,14 @@ void Game_ConfigGame::LoadFromArgs(CmdlineParser& cp) {
+ 			new_game.Set(arg.ArgIsOn());
+ 			continue;
+ 		}
++		if (cp.ParseNext(arg, 0, {"--message-auto-wrap", "--no-message-auto-wrap"})) {
++			message_auto_wrap.Set(arg.ArgIsOn());
++			continue;
++		}
++		if (cp.ParseNext(arg, 0, {"--message-wrap-kinsoku", "--no-message-wrap-kinsoku"})) {
++			message_wrap_kinsoku.Set(arg.ArgIsOn());
++			continue;
++		}
+ 		if (cp.ParseNext(arg, 1, "--engine")) {
+ 			if (arg.NumValues() > 0) {
+ 				const auto& v = arg.Value(0);
+@@ -193,6 +201,8 @@ void Game_ConfigGame::LoadFromStream(Filesystem_Stream::InputStream& is) {
+ 	new_game.FromIni(ini);
+ 	engine_str.FromIni(ini);
+ 	fake_resolution.FromIni(ini);
++	message_auto_wrap.FromIni(ini);
++	message_wrap_kinsoku.FromIni(ini);
+ 
+ 	if (patch_easyrpg.FromIni(ini)) {
+ 		patch_override = true;
+diff --git a/src/game_config_game.h b/src/game_config_game.h
+index fe9e3ec..584035e 100644
+--- a/src/game_config_game.h
++++ b/src/game_config_game.h
+@@ -38,6 +38,8 @@ struct Game_ConfigGame {
+ 	BoolConfigParam new_game{ "Start new game", "Skips the title screen and starts a new game directly", "Game", "NewGame", false };
+ 	StringConfigParam engine_str{ "Engine", "", "Game", "Engine", std::string() };
+ 	BoolConfigParam fake_resolution{ "Fake Metrics", "Makes games run on higher resolutions (with some success)", "Game", "FakeResolution", false };
++	BoolConfigParam message_auto_wrap{ "Message Auto Wrap", "Automatically wrap long message lines (MZ-style)", "Game", "MessageAutoWrap", true };
++	BoolConfigParam message_wrap_kinsoku{ "Message Wrap Kinsoku", "Apply Japanese kinsoku rules when auto-wrapping messages", "Game", "MessageWrapKinsoku", true };
+ 	BoolConfigParam patch_easyrpg{ "EasyRPG", "EasyRPG Engine Extensions", "Patch", "EasyRPG", false };
+ 	BoolConfigParam patch_destiny{ "Destiny Patch", "", "Patch", "Destiny", false };
+ 	BoolConfigParam patch_dynrpg{ "DynRPG", "", "Patch", "DynRPG", false };
+diff --git a/src/window_message.cpp b/src/window_message.cpp
+index dbde321..260a957 100644
+--- a/src/window_message.cpp
++++ b/src/window_message.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ // Headers
++#include <algorithm>
+ #include <cctype>
+ #include <sstream>
+ #include <iterator>
+@@ -81,6 +82,324 @@ void DebugLogText(const char* fmt, Args&&... args) {
+ template <typename... Args>
+ void DebugLogText(const char*, Args&&...) { }
+ #endif
++
++struct AutoWrapToken {
++	const char* begin = nullptr;
++	const char* end = nullptr;
++	char32_t ch = 0;
++	int width = 0;
++	bool is_escape_cmd = false;
++	bool is_color_cmd = false;
++	int color_val = 0;
++	bool is_speed_cmd = false;
++	int speed_val = 1;
++	bool is_space = false;
++	bool is_ascii_word = false;
++	bool is_no_line_start = false;
++	bool is_no_line_end = false;
++};
++
++bool IsKinsokuLineStart(char32_t ch) {
++	switch (ch) {
++	case 0x0021: case 0x0029: case 0x002C: case 0x002E: case 0x003A: case 0x003B:
++	case 0x003F: case 0x005D: case 0x007D:
++	case 0x2019: case 0x201D: case 0x2025: case 0x2026:
++	case 0x3001: case 0x3002: case 0x3005: case 0x3009: case 0x300B: case 0x300D:
++	case 0x300F: case 0x3011: case 0x3015: case 0x3017: case 0x3019: case 0x301B:
++	case 0x301C:
++	case 0x3041: case 0x3043: case 0x3045: case 0x3047: case 0x3049: case 0x3063:
++	case 0x3083: case 0x3085: case 0x3087: case 0x308E: case 0x309D: case 0x309E:
++	case 0x30A1: case 0x30A3: case 0x30A5: case 0x30A7: case 0x30A9: case 0x30C3:
++	case 0x30E3: case 0x30E5: case 0x30E7: case 0x30EE: case 0x30F5: case 0x30F6:
++	case 0x30FB: case 0x30FC: case 0x30FD: case 0x30FE:
++	case 0xFF01: case 0xFF09: case 0xFF0C: case 0xFF0E: case 0xFF1A: case 0xFF1B:
++	case 0xFF1F: case 0xFF3D: case 0xFF5D: case 0xFF5E: case 0xFF60: case 0xFF61:
++	case 0xFF63: case 0xFF64: case 0xFF65:
++		return true;
++	default:
++		return false;
++	}
++}
++
++bool IsKinsokuLineEnd(char32_t ch) {
++	switch (ch) {
++	case 0x0028: case 0x005B: case 0x007B: case 0x2018: case 0x201C:
++	case 0x3008: case 0x300A: case 0x300C: case 0x300E: case 0x3010:
++	case 0x3014: case 0x3016: case 0x3018: case 0x301A:
++	case 0xFF08: case 0xFF3B: case 0xFF5B: case 0xFF5F: case 0xFF62:
++		return true;
++	default:
++		return false;
++	}
++}
++
++bool IsAsciiWordChar(char32_t ch) {
++	return (ch >= '0' && ch <= '9')
++		|| (ch >= 'A' && ch <= 'Z')
++		|| (ch >= 'a' && ch <= 'z')
++		|| ch == '\'' || ch == '-' || ch == '_';
++}
++
++struct AutoWrapState {
++	std::string color_token;
++	int color_val = 0;
++	std::string speed_token;
++	int speed_val = 1;
++};
++
++void UpdateAutoWrapStateFromRange(const std::vector<AutoWrapToken>& tokens, size_t start_idx, size_t end_idx, AutoWrapState& state) {
++	for (size_t i = start_idx; i < end_idx; ++i) {
++		const auto& tk = tokens[i];
++		if (tk.is_color_cmd) {
++			state.color_val = tk.color_val;
++			state.color_token = (tk.color_val != 0) ? std::string(tk.begin, tk.end) : std::string();
++		} else if (tk.is_speed_cmd) {
++			state.speed_val = tk.speed_val;
++			state.speed_token = (tk.speed_val != 1) ? std::string(tk.begin, tk.end) : std::string();
++		}
++	}
++}
++
++std::vector<AutoWrapToken> TokenizeMessageLine(std::string_view line, const Font& font) {
++	std::vector<AutoWrapToken> tokens;
++	const char* iter = line.data();
++	const char* end = line.data() + line.size();
++	const int half_space_w = std::max(1, Text::GetSize(font, " ").width / 2);
++
++	while (iter < end) {
++		auto tret = Utils::TextNext(iter, end, Player::escape_char);
++		if (!tret) {
++			if (tret.next <= iter) {
++				break;
++			}
++			iter = tret.next;
++			continue;
++		}
++
++		AutoWrapToken tk;
++		tk.begin = iter;
++		tk.ch = tret.ch;
++
++		if (tret.is_exfont) {
++			tk.end = tret.next;
++			tk.width = Font::exfont ? Font::exfont->GetSize(tret.ch).width : 12;
++			iter = tret.next;
++			tokens.push_back(tk);
++			continue;
++		}
++
++		if (tret.is_escape && tret.ch != Player::escape_char) {
++			switch (tret.ch) {
++			case 'c':
++			case 'C': {
++				auto pres = Game_Message::ParseColor(tret.next, end, Player::escape_char, true);
++				tk.end = pres.next;
++				tk.width = 0;
++				tk.is_escape_cmd = true;
++				tk.is_color_cmd = true;
++				tk.color_val = pres.value > 19 ? 0 : pres.value;
++				iter = pres.next;
++				break;
++			}
++			case 's':
++			case 'S': {
++				auto pres = Game_Message::ParseSpeed(tret.next, end, Player::escape_char, true);
++				tk.end = pres.next;
++				tk.width = 0;
++				tk.is_escape_cmd = true;
++				tk.is_speed_cmd = true;
++				tk.speed_val = Utils::Clamp(pres.value, 1, 20);
++				iter = pres.next;
++				break;
++			}
++			case '_': {
++				tk.end = tret.next;
++				tk.width = half_space_w;
++				tk.is_space = true;
++				iter = tret.next;
++				break;
++			}
++			default: {
++				tk.end = tret.next;
++				tk.width = 0;
++				tk.is_escape_cmd = true;
++				iter = tret.next;
++				break;
++			}
++			}
++			tokens.push_back(tk);
++			continue;
++		}
++
++		if (Utils::IsControlCharacter(tret.ch)) {
++			iter = tret.next;
++			continue;
++		}
++
++		tk.end = tret.next;
++		tk.width = font.GetSize(tret.ch).width;
++		tk.is_space = (tret.ch == ' ');
++		tk.is_ascii_word = IsAsciiWordChar(tret.ch);
++		tk.is_no_line_start = IsKinsokuLineStart(tret.ch);
++		tk.is_no_line_end = IsKinsokuLineEnd(tret.ch);
++		iter = tret.next;
++		tokens.push_back(tk);
++	}
++
++	return tokens;
++}
++
++std::vector<std::string> WrapMessageLineAuto(
++	std::string_view raw_line,
++	int max_width,
++	const Font& font,
++	bool use_kinsoku,
++	AutoWrapState& state,
++	std::vector<AutoWrapState>* out_start_states = nullptr)
++{
++	std::vector<std::string> result;
++	bool has_page_break = (!raw_line.empty() && raw_line.back() == '\f');
++	std::string_view body = has_page_break ? raw_line.substr(0, raw_line.size() - 1) : raw_line;
++
++	if (body.empty()) {
++		if (out_start_states) {
++			out_start_states->push_back(state);
++		}
++		result.emplace_back(raw_line);
++		return result;
++	}
++
++	auto tokens = TokenizeMessageLine(body, font);
++	int total_width = 0;
++	for (const auto& tk : tokens) {
++		total_width += tk.width;
++	}
++
++	// Fast path: line already fits within window width, keep completely unmodified.
++	if (total_width <= max_width || tokens.empty()) {
++		if (out_start_states) {
++			out_start_states->push_back(state);
++		}
++		UpdateAutoWrapStateFromRange(tokens, 0, tokens.size(), state);
++		result.emplace_back(raw_line);
++		return result;
++	}
++
++	size_t line_start = 0;
++	const size_t n = tokens.size();
++
++	while (line_start < n) {
++		AutoWrapState line_begin_state = state;
++		int cur_width = 0;
++		size_t i = line_start;
++		size_t break_idx = n;
++		bool trim_trailing_space = false;
++
++		while (i < n) {
++			const auto& tk = tokens[i];
++			if (tk.width > 0 && cur_width > 0 && (cur_width + tk.width) > max_width) {
++				break_idx = i;
++
++				// 1) English / ASCII word-boundary break when inside an ASCII word
++				if (tk.is_ascii_word && i > line_start && tokens[i - 1].is_ascii_word) {
++					int w_acc = 0;
++					size_t best_space = n;
++					for (size_t k = line_start; k < i; ++k) {
++						if (tokens[k].is_space && w_acc >= max_width / 2) {
++							best_space = k;
++						}
++						w_acc += tokens[k].width;
++					}
++					if (best_space != n && best_space + 1 > line_start) {
++						break_idx = best_space + 1;
++						trim_trailing_space = true;
++					}
++				}
++
++				// 2) Japanese Kinsoku rules (only when not breaking on ASCII space)
++				if (use_kinsoku && !trim_trailing_space) {
++					auto count_printable = [&](size_t from, size_t to) {
++						int cnt = 0;
++						for (size_t k = from; k < to; ++k) {
++							if (tokens[k].width > 0) {
++								++cnt;
++							}
++						}
++						return cnt;
++					};
++					auto prev_printable_with_escapes = [&](size_t idx) -> size_t {
++						size_t p = idx;
++						while (p > line_start && tokens[p - 1].width == 0) {
++							--p;
++						}
++						if (p > line_start) {
++							--p;
++							while (p > line_start && tokens[p - 1].is_escape_cmd) {
++								--p;
++							}
++						}
++						return p;
++					};
++
++					if (tokens[break_idx].is_no_line_start && count_printable(line_start, break_idx) >= 2) {
++						size_t pulled = prev_printable_with_escapes(break_idx);
++						if (pulled > line_start && count_printable(line_start, pulled) >= 1) {
++							break_idx = pulled;
++						}
++					} else if (break_idx > line_start) {
++						size_t last_p = break_idx;
++						while (last_p > line_start && tokens[last_p - 1].width == 0) {
++							--last_p;
++						}
++						if (last_p > line_start && tokens[last_p - 1].is_no_line_end && count_printable(line_start, break_idx) >= 2) {
++							size_t pulled = prev_printable_with_escapes(break_idx);
++							if (pulled > line_start && count_printable(line_start, pulled) >= 1) {
++								break_idx = pulled;
++							}
++						}
++					}
++				}
++				break;
++			}
++			cur_width += tk.width;
++			++i;
++		}
++
++		// Safety guarantee: always make forward progress
++		if (break_idx <= line_start) {
++			break_idx = line_start + 1;
++		}
++
++		size_t emit_end = break_idx;
++		if (trim_trailing_space && emit_end > line_start && tokens[emit_end - 1].is_space) {
++			--emit_end;
++		}
++
++		std::string piece;
++		if (emit_end > line_start) {
++			piece.assign(tokens[line_start].begin, tokens[emit_end - 1].end);
++		}
++		if (out_start_states) {
++			out_start_states->push_back(line_begin_state);
++		}
++		UpdateAutoWrapStateFromRange(tokens, line_start, break_idx, state);
++		result.push_back(std::move(piece));
++
++		line_start = break_idx;
++		// After ASCII space wrap, skip any redundant ASCII space at the start of the wrapped line
++		if (trim_trailing_space) {
++			while (line_start < n && tokens[line_start].is_space && tokens[line_start].ch == ' ') {
++				++line_start;
++			}
++		}
++	}
++
++	if (has_page_break && !result.empty()) {
++		result.back().push_back('\f');
++	}
++	return result;
++}
++
+ } //namespace
+ 
+ // C4428 is nonsense
+@@ -145,24 +464,95 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
+ 	}
+ 
+ 	const auto& lines = pending_message.GetLines();
++	const int max_lines = GetMaxLinesPerPage();
++
++	effective_choice_start = pending_message.HasChoices() ? pending_message.GetChoiceStartLine() : -1;
++	effective_num_input_start = pending_message.HasNumberInput() ? pending_message.GetNumberInputStartLine() : -1;
+ 
+ 	int num_lines = 0;
+-	auto append = [&](const std::string& line) {
++	bool auto_page_broken = false;
++	auto append = [&](const std::string& line, const AutoWrapState* carry_state = nullptr) {
+ 		bool force_page_break = (!line.empty() && line.back() == '\f');
+ 
++		if (num_lines == 0 && auto_page_broken && carry_state != nullptr) {
++			if (!carry_state->color_token.empty()) {
++				text.append(carry_state->color_token);
++			}
++			if (!carry_state->speed_token.empty()) {
++				text.append(carry_state->speed_token);
++			}
++		}
++		auto_page_broken = false;
++
+ 		text.append(line, 0, line.size() - force_page_break);
+ 		if (line.empty() || text.back() != '\n') {
+ 			text.push_back('\n');
+ 		}
+ 		++num_lines;
+ 
+-		if (num_lines == GetMaxLinesPerPage() || force_page_break) {
++		if (num_lines == max_lines || force_page_break) {
+ 			text.push_back('\f');
++			auto_page_broken = (!force_page_break);
+ 			num_lines = 0;
+ 		}
+ 	};
+ 
+-	if (pending_message.IsWordWrapped()) {
++	const bool use_auto_wrap = Player::game_config.message_auto_wrap.Get();
++	const bool use_kinsoku = Player::game_config.message_wrap_kinsoku.Get();
++
++	if (use_auto_wrap) {
++		FontRef wrap_font = GetFont() ? GetFont() : Font::Default();
++		int max_width = contents ? contents->GetWidth() : (width - 16);
++		if (IsFaceEnabled()) {
++			max_width -= (LeftMargin + FaceSize + RightFaceMargin);
++		}
++		if (max_width < 24) {
++			max_width = 24;
++		}
++
++		const size_t msg_line_count = pending_message.HasChoices()
++			? static_cast<size_t>(std::max(0, pending_message.GetChoiceStartLine()))
++			: lines.size();
++
++		AutoWrapState wrap_state;
++		for (size_t idx = 0; idx < msg_line_count && idx < lines.size(); ++idx) {
++			const std::string& line = lines[idx];
++			std::vector<AutoWrapState> seg_states;
++			auto wrapped_lines = WrapMessageLineAuto(line, max_width, *wrap_font, use_kinsoku, wrap_state, &seg_states);
++			for (size_t wi = 0; wi < wrapped_lines.size(); ++wi) {
++				const AutoWrapState* carry = (wi < seg_states.size()) ? &seg_states[wi] : nullptr;
++				bool explicit_pb = (!wrapped_lines[wi].empty() && wrapped_lines[wi].back() == '\f');
++				append(wrapped_lines[wi], carry);
++				if (explicit_pb) {
++					wrap_state = AutoWrapState{};
++				}
++			}
++		}
++
++		if (pending_message.HasChoices()) {
++			const int num_choices = pending_message.GetNumChoices();
++			if (num_lines > 0 && (num_lines + num_choices) > max_lines) {
++				text.push_back('\f');
++				num_lines = 0;
++				auto_page_broken = false;
++			}
++			effective_choice_start = num_lines;
++			for (size_t idx = msg_line_count; idx < lines.size(); ++idx) {
++				append(lines[idx]);
++			}
++		} else if (pending_message.HasNumberInput()) {
++			if (num_lines >= max_lines) {
++				text.push_back('\f');
++				num_lines = 0;
++				auto_page_broken = false;
++			}
++			effective_num_input_start = num_lines;
++			if (num_lines == 0 && !text.empty() && text.back() == '\f') {
++				// Previous page ended on a full page; add a dedicated final page for number input
++				text.push_back('\f');
++			}
++		}
++	} else if (pending_message.IsWordWrapped()) {
+ 		for (const std::string& line : lines) {
+ 			/* TODO: don't take commands like \> \< into account when word-wrapping */
+ 			Game_Message::WordWrap(
+@@ -199,9 +589,9 @@ void Window_Message::StartMessageProcessing(PendingMessage pm) {
+ void Window_Message::OnFinishPage() {
+ 	DebugLog("{}: FINISH PAGE");
+ 
+-	if (pending_message.GetNumChoices() > 0) {
++	if (current_page_is_final && pending_message.GetNumChoices() > 0) {
+ 		StartChoiceProcessing();
+-	} else if (pending_message.HasNumberInput()) {
++	} else if (current_page_is_final && pending_message.HasNumberInput()) {
+ 		StartNumberInputProcessing();
+ 	} else if (!kill_page) {
+ 		DebugLog("{}: SET PAUSE");
+@@ -303,13 +693,15 @@ void Window_Message::InsertNewPage() {
+ 		contents_x = 0;
+ 	}
+ 
+-	if (pending_message.GetChoiceStartLine() == 0 && pending_message.HasChoices()) {
++	current_page_is_final = IsCurrentPageFinal();
++
++	if (current_page_is_final && effective_choice_start == 0 && pending_message.HasChoices()) {
+ 		contents_x += 12;
+ 	}
+ 
+ 	contents_y = 2;
+ 
+-	if (pending_message.GetNumberInputStartLine() == 0 && pending_message.HasNumberInput()) {
++	if (current_page_is_final && effective_num_input_start == 0 && pending_message.HasNumberInput()) {
+ 		// If there is an input window on the first line
+ 		StartNumberInputProcessing();
+ 	}
+@@ -337,8 +729,8 @@ void Window_Message::InsertNewLine() {
+ 	contents_y += 16;
+ 	++line_count;
+ 
+-	if (pending_message.HasChoices() && line_count >= pending_message.GetChoiceStartLine()) {
+-		unsigned choice_index = line_count - pending_message.GetChoiceStartLine();
++	if (current_page_is_final && pending_message.HasChoices() && effective_choice_start >= 0 && line_count >= effective_choice_start) {
++		unsigned choice_index = line_count - effective_choice_start;
+ 		if (pending_message.GetChoiceResetColor()) {
+ 			// Check for disabled choices
+ 			if (!pending_message.IsChoiceEnabled(choice_index)) {
+@@ -760,7 +1152,8 @@ void Window_Message::IncrementLineCharCounter(int width) {
+ void Window_Message::UpdateCursorRect() {
+ 	if (index >= 0) {
+ 		int x_pos = 2;
+-		int y_pos = (pending_message.GetChoiceStartLine() + index) * 16;
++		int choice_base = (effective_choice_start >= 0) ? effective_choice_start : pending_message.GetChoiceStartLine();
++		int y_pos = (choice_base + index) * 16;
+ 		int width = contents->GetWidth() - 4;
+ 
+ 		if (IsFaceEnabled()) {
+@@ -892,3 +1285,17 @@ bool Window_Message::IsFaceEnabled() const {
+ 	return pending_message.IsFaceEnabled() && !Main_Data::game_system->GetMessageFaceName().empty();
+ }
+ 
++bool Window_Message::IsCurrentPageFinal() const {
++	if (!text_index || text.empty()) {
++		return true;
++	}
++	const char* end = text.data() + text.size();
++	const char* p = text_index;
++	while (p < end) {
++		if (*p == '\f') {
++			return (p + 1) >= end;
++		}
++		++p;
++	}
++	return true;
++}
+diff --git a/src/window_message.h b/src/window_message.h
+index 8d90546..a5be6d3 100644
+--- a/src/window_message.h
++++ b/src/window_message.h
+@@ -149,6 +149,12 @@ protected:
+ 	int line_count = 0;
+ 	/** Maximum number of lines per page */
+ 	int max_lines_per_page = 4;
++	/** Effective choice start line on the final page (adjusted after auto-wrapping) */
++	int effective_choice_start = -1;
++	/** Effective number input start line on the final page (adjusted after auto-wrapping) */
++	int effective_num_input_start = -1;
++	/** True if the currently displayed page is the final page of this PendingMessage */
++	bool current_page_is_final = true;
+ 	/** Index of the next char in text that will be output. */
+ 	const char* text_index = nullptr;
+ 	/** text message that will be displayed. */
+@@ -199,6 +205,7 @@ protected:
+ 	void SetWait(int frames);
+ 
+ 	bool IsFaceEnabled() const;
++	bool IsCurrentPageFinal() const;
+ };
+ 
+ inline const PendingMessage& Window_Message::GetPendingMessage() const {
